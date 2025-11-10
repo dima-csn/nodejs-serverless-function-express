@@ -1,0 +1,122 @@
+D L, [11/10/2025 11:14 AM]
+// api/getPropertyData.js
+// Vercel serverless function (Node 18 compatible).
+// Deploy to Vercel; endpoint will be /api/getPropertyData
+//
+// Environment variable (optional):
+//   ZILLOW_API_KEY = your zillow API key (if you have one)
+//
+// If ZILLOW_API_KEY is set, the handler will attempt Zillow first (you must implement the Zillow request - placeholder included).
+// Otherwise, it falls back to county parcel queries for St Johns (SJC) and Duval (Duval/Jacksonville).
+//
+// Note: This code uses only public endpoints for county parcels. Zillow usage may require you to follow Zillow policy.
+
+import fetch from "node-fetch";
+
+export default async function handler(req, res) {
+  if (req.method !== "POST") return res.status(405).json({ error: "Use POST" });
+  try {
+    const { address } = req.body || {};
+    if (!address || String(address).trim().length < 5) {
+      return res.status(400).json({ error: "address is required" });
+    }
+
+    // 1) Geocode via Nominatim (free)
+    const geoResp = await fetch(
+      "https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent(address),
+      { headers: { "User-Agent": "GatorTopEstimator/1.0 (+https://gatortoproofing.com)" } }
+    );
+    const geoJson = await geoResp.json();
+    if (!geoJson || geoJson.length === 0) {
+      return res.status(404).json({ error: "Geocode failed" });
+    }
+    const { lat, lon, display_name } = geoJson[0];
+
+    // Optional: If you have Zillow API key, attempt Zillow first (placeholder)
+    const ZILLOW_KEY = process.env.ZILLOW_API_KEY || "";
+    if (ZILLOW_KEY) {
+      try {
+        // NOTE: Zillow's official endpoints/paths vary and require a valid API key/account.
+        // Replace the placeholder below with the real Zillow API call your account supports.
+        // Example placeholder (INVALID) - customize with your actual Zillow API method:
+        /*
+        const zresp = await fetch(`https://api.zillow.com/v2/property?address=${encodeURIComponent(address)}&apiKey=${ZILLOW_KEY}`);
+        const zjson = await zresp.json();
+        if (zjson && zjson.livingArea) {
+          return res.json({ houseArea: Math.round(Number(zjson.livingArea)), source: "zillow" });
+        }
+        */
+      } catch (e) {
+        // Zillow attempt failed - fallback to county
+      }
+    }
+
+    // 2) Determine county guess by reverse-geocoding bounding boxes or by searching display_name
+    const displayLower = (display_name || "").toLowerCase();
+
+    // We'll attempt both St Johns (SJC) and Duval (Jacksonville) sequentially.
+    // First try St Johns County arcgis layer (earlier used endpoint).
+    try {
+      // St Johns ArcGIS FeatureServer query - point intersect
+      const stJohnsUrlBase = "https://www.gis.sjcfl.us/portal_sjcgis/rest/services/Parcel_PLSS/FeatureServer/0/query";
+      const stUrl = ${stJohnsUrlBase}?f=json&geometry=${encodeURIComponent(lon + "," + lat)}&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=false;
+      const stResp = await fetch(stUrl);
+      const stJson = await stResp.json();
+      if (stJson && stJson.features && stJson.features.length > 0) {
+        const attrs = stJson.features[0].attributes || {};
+        const area = extractAreaFromAttributes(attrs);
+        if (area) return res.json({ houseArea: area, source: "st_johns_parcel" });
+      }
+    } catch (e) {
+      // ignore - fallback
+    }
+
+    // Next try Duval (COJ mapserver)
+    try {
+      const duvalUrlBase = "https://maps.coj.net/coj/rest/services/CityBiz/Parcels/MapServer/0/query";
+      const duvalUrl = ${duvalUrlBase}?f=json&geometry=${encodeURIComponent(lon + "," + lat)}&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=false;
+      const dvResp = await fetch(duvalUrl);
+      const dvJson = await dvResp.json();
+      if (dvJson && dvJson.features && dvJson.features.length > 0) {
+        const attrs = dvJson.features[0].attributes || {};
+        const area = extractAreaFromAttributes(attrs);
+        if (area) return res.
+
+D L, [11/10/2025 11:14 AM]
+json({ houseArea: area, source: "duval_parcel" });
+      }
+    } catch (e) {
+      // ignore - fallback
+    }
+
+    // If county endpoints failed, attempt a generic parcel lookup by reverse geocode to get county name and try other methods.
+    // As a final fallback: try scanning other public endpoints could be added here.
+    // If we cannot find, return instructive response so frontend asks user to enter area manually.
+    return res.status(404).json({ error: "No parcel data found for this address in St Johns or Duval. Please enter house area manually.", source: "none" });
+  } catch (err) {
+    console.error("getPropertyData error:", err);
+    return res.status(500).json({ error: "internal_error" });
+  }
+}
+
+// helper: look for many common attribute keys
+function extractAreaFromAttributes(attrs) {
+  if (!attrs || typeof attrs !== "object") return null;
+  const possibleKeys = [
+    "LIVING_AREA","LIV_AREA","LIVINGAREA","HEATED_SQFT","HEATED_AREA","TOT_LIVING","TOT_LIVE_AREA",
+    "TOT_LIVING_AREA","TOT_LIV_AREA","BLDG_LIV_AREA","BUILDING_SQFT","RES_LIVING_AREA","RES_AREA",
+    "BLD_LIV_AR","ABOVE_GRADE_SQFT","SQFT","LIVINGSQFT","GROSS_AREA","LIVABLE_AREA"
+  ];
+  for (const k of possibleKeys) {
+    if (k in attrs) {
+      const v = Number(attrs[k]);
+      if (!isNaN(v) && v > 0) return Math.round(v);
+    }
+  }
+  // numeric scan: return integer attribute that looks like a living area (300-20000)
+  for (const key in attrs) {
+    const v = Number(attrs[key]);
+    if (!isNaN(v) && v > 300 && v < 20000 && Number.isInteger(v)) return Math.round(v);
+  }
+  return null;
+}
